@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>威斯敏斯特 · Westminster</title>
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("westminster.theme.v1");
+        if (t === "light" || t === "dark") {
+          document.documentElement.setAttribute("data-theme", t);
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/vendor/katex/katex.min.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
+  <script defer src="/static/vendor/katex/katex.min.js"></script>
+  <script defer src="/static/vendor/marked.umd.js"></script>
+</head>
+<body>
+  <div id="app" class="shell">
+    <!-- Translucent Left Sidebar: Meetings & Archive -->
+    <aside class="rail" id="left-rail">
+      <div class="rail-header">
+        <div class="brand">
+          <div class="brand-emblem" title="威斯敏斯特 · Order！">
+            <svg class="brand-svg" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <path d="M14 2.8L16.3 7.6H11.7L14 2.8Z" fill="currentColor" opacity="0.92" />
+              <rect x="10.4" y="7.6" width="7.2" height="2.4" rx="0.6" stroke="currentColor" stroke-width="1.35" />
+              <rect x="9.4" y="10" width="9.2" height="8.6" rx="1.2" stroke="currentColor" stroke-width="1.4" />
+              <circle cx="14" cy="14.3" r="2.7" stroke="var(--accent)" stroke-width="1.35" />
+              <path d="M14 12.8V14.3L15.2 15" stroke="var(--accent)" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M10.4 18.6V24.2M17.6 18.6V24.2M12.8 19.6V24.2M15.2 19.6V24.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              <path d="M4.6 24.2V19.9C4.6 18.9 5.4 18.2 6.4 18.2H9.4M23.4 24.2V19.9C23.4 18.9 22.6 18.2 21.6 18.2H18.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+              <path d="M3.2 24.2H24.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+            <span class="brand-dot" id="sse-dot" title="实时同步状态"></span>
+          </div>
+          <div class="brand-text">
+            <span class="brand-title">威斯敏斯特</span>
+            <span class="brand-slogan">Order！</span>
+          </div>
+        </div>
+        <div class="rail-header-actions">
+          <button id="btn-new-meeting" class="icon-btn" title="拉起新会议" aria-label="拉起新会议">＋</button>
+          <button id="btn-close-rail" class="icon-btn" title="收起侧边栏" aria-label="收起侧边栏">‹</button>
+        </div>
+      </div>
+
+      <div class="rail-search">
+        <input id="search-input" type="search" class="search-pill" placeholder="搜索会议..." />
+        <div class="pill-tabs" id="status-filter">
+          <button data-status="all" class="active">全部</button>
+          <button data-status="active">进行中</button>
+          <button data-status="archived">已归档</button>
+        </div>
+      </div>
+
+      <div id="meeting-list" class="meeting-list">
+        <div class="empty-hint">正在载入会议...</div>
+      </div>
+
+      <div class="rail-footer">
+        <button id="btn-new-job" class="ghost-link">+ 新建工作空间</button>
+        <span id="sse-label" class="sse-caption">连接中</span>
+      </div>
+    </aside>
+
+    <!-- Main Immersive Chamber Canvas -->
+    <main class="chamber">
+      <!-- Floating Frosted-Glass Top Navigation -->
+      <header class="glass-header">
+        <div class="header-left">
+          <button id="btn-toggle-rail" class="icon-btn" title="展开/收起会议列表" aria-label="会议列表">☰</button>
+          <div class="header-title-group" id="btn-toggle-agenda" title="点击展开或收起议题与会议详情">
+            <div class="header-title-row">
+              <h1 id="hdr-title" class="chamber-title">威斯敏斯特</h1>
+              <span id="hdr-status-dot" class="status-dot hidden" title="会议状态"></span>
+            </div>
+            <div id="hdr-subtitle" class="header-subtitle">选择或发起一场议会对话</div>
+          </div>
+        </div>
+
+        <div class="header-right">
+          <button id="btn-run-round" class="pill-btn pill-primary" title="推进下一轮 AI 讨论">▶ 下一轮</button>
+          <button id="btn-save-meeting" class="pill-btn" title="保存当前会议纪要">保存</button>
+          <button id="btn-toggle-inspector" class="pill-btn" title="打开席位、表决与存档面板">
+            议会 <span id="inspector-badge" class="pill-count hidden">0</span>
+          </button>
+          <button id="btn-theme-toggle" class="icon-btn" title="切换浅色 / 深色主题" aria-label="切换主题">🌙</button>
+          <div class="menu-wrap">
+            <button id="btn-more-menu" class="icon-btn" title="更多" aria-label="更多">⋯</button>
+            <div id="more-menu" class="popover-menu hidden">
+              <button id="btn-toggle-arc" class="menu-item">
+                <span>显示 / 隐藏弧形席位</span>
+              </button>
+              <button id="btn-toggle-mode" class="menu-item">
+                <span>转发模式</span>
+                <span id="hdr-delivery-mode" class="muted small">—</span>
+              </button>
+              <button id="btn-toggle-secondary-all" class="menu-item">
+                <span>显示全部次级信息</span>
+                <span id="hdr-secondary-state" class="muted small">关</span>
+              </button>
+              <div class="menu-divider"></div>
+              <button id="btn-export-md" class="menu-item">导出 Markdown 纪要</button>
+              <button id="btn-export-json" class="menu-item">导出 JSON 档案</button>
+              <div class="menu-divider"></div>
+              <button id="btn-archive-meeting" class="menu-item">归档会议</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <!-- Frameless Floating Red/Green Vote Arc (shown in right whitespace when inspector drawer is closed) -->
+      <button
+        type="button"
+        id="floating-vote-arc"
+        class="floating-vote-arc hidden"
+        title="点击查看详细表决结果"
+        aria-label="查看详细表决结果"
+      ></button>
+
+      <!-- Scrollable Immersive Stage (Arc + Agenda Sheet + Chat Bubbles all flow gracefully together) -->
+      <div id="chat-viewport" class="chat-viewport">
+        <!-- Expandable Agenda & Secondary Context Sheet (Quiet by default) -->
+        <section id="agenda-sheet" class="agenda-sheet hidden">
+          <div class="agenda-card">
+            <div class="agenda-card-top">
+              <span class="agenda-eyebrow">当前议题</span>
+              <span id="hdr-job-name" class="muted small"></span>
+              <button id="btn-agenda-close" class="ghost-link" style="margin-left:auto">收起</button>
+            </div>
+            <div id="agenda-text" class="agenda-body"></div>
+            <div id="chamber-telemetry" class="telemetry-row"></div>
+          </div>
+        </section>
+
+        <!-- Sculptural Parliamentary Hemicycle -->
+        <section id="hemicycle-section" class="hemicycle-section hidden">
+          <div id="hemicycle-stage" class="hemicycle-stage"></div>
+          <div id="hemicycle-seat-detail" class="seat-popover-strip hidden"></div>
+          <div class="filter-pill-bar">
+            <div class="filter-pills" id="event-filter-chips">
+              <button class="f-pill active" data-filter="all">全部</button>
+              <button class="f-pill" data-filter="speech">对话</button>
+              <button class="f-pill" data-filter="human">我的发言</button>
+              <button class="f-pill" data-filter="governance">表决</button>
+            </div>
+            <button id="btn-clear-seat-filter" class="ghost-link hidden">取消席位筛选</button>
+          </div>
+        </section>
+
+        <!-- Chat Bubbles Feed -->
+        <section id="timeline" class="chat-stream">
+          <div class="empty-stage">
+            <div class="empty-emblem">W</div>
+            <h2>威斯敏斯特议会大厅</h2>
+            <p>在左侧选择一场会议，或由议长拉起新议题，像聊天一样参与多 AI 席位的讨论与表决。</p>
+          </div>
+        </section>
+      </div>
+
+      <!-- Floating Open-Motion Nudge (only shown when a motion awaits your vote) -->
+      <div id="vote-nudge" class="vote-nudge hidden">
+        <span id="vote-nudge-text">有一项动议等待你的高权重表决</span>
+        <button id="btn-open-votes" class="nudge-action">去表决 →</button>
+      </div>
+
+      <!-- Floating Apple-Style Pill Composer -->
+      <footer class="composer-dock" id="composer">
+        <div class="composer-shell">
+          <div class="composer-meta-row" id="composer-meta-row">
+            <div class="mode-pills" id="composer-mode">
+              <button data-mode="human" class="active">发言</button>
+              <button data-mode="call">@ 点名 AI</button>
+              <button data-mode="note">议长备注</button>
+            </div>
+            <div id="composer-call-seat-wrap" class="composer-inline hidden">
+              <select id="composer-call-seat" class="mini-select"></select>
+            </div>
+            <div id="composer-targets-wrap" class="composer-inline">
+              <div id="composer-target-chips" class="target-chips"></div>
+            </div>
+          </div>
+
+          <div class="composer-input-row">
+            <textarea
+              id="composer-input"
+              class="composer-textarea"
+              rows="1"
+              placeholder="说点什么加入讨论…（Enter 换行，Ctrl+Enter 发送）"
+            ></textarea>
+            <button id="btn-send" class="send-circle" title="发送 (Ctrl+Enter)" aria-label="发送">↑</button>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <!-- Slide-Over Frosted Glass Inspector (Hidden by default for pure immersion) -->
+    <div id="inspector-backdrop" class="drawer-backdrop hidden"></div>
+    <aside class="inspector-drawer" id="right-inspector" aria-label="议会控制面板">
+      <div class="drawer-header">
+        <div class="pill-tabs drawer-tabs" id="inspector-tabs">
+          <button data-tab="seats" class="active">席位 <span id="cnt-seats" class="tab-num">0</span></button>
+          <button data-tab="votes">表决 <span id="cnt-motions" class="tab-num">0</span></button>
+          <button data-tab="archive">存档 <span id="cnt-snaps" class="tab-num">0</span></button>
+        </div>
+        <button id="btn-close-inspector" class="icon-btn" title="关闭面板" aria-label="关闭">✕</button>
+      </div>
+
+      <!-- Tab: Seats & Custom Avatars -->
+      <div id="tab-seats" class="drawer-panel active">
+        <div id="seats-list" class="stack"></div>
+        <button id="btn-add-seat" class="pill-btn full-width mt-12 hidden">+ 添加新席位</button>
+      </div>
+
+      <!-- Tab: Weighted Motions & Voting -->
+      <div id="tab-votes" class="drawer-panel">
+        <div class="panel-row">
+          <span class="muted small">人类席位默认拥有更高权重</span>
+          <button id="btn-new-motion" class="pill-btn pill-primary btn-xs hidden">+ 发起动议</button>
+        </div>
+        <div id="motions-list" class="stack mt-12"></div>
+      </div>
+
+      <!-- Tab: Save Snapshots & Secondary Callbacks -->
+      <div id="tab-archive" class="drawer-panel">
+        <div id="save-box" class="glass-card hidden">
+          <div class="card-title">保存会议纪要</div>
+          <p class="muted small mt-4">导出 Markdown 与 JSON 快照到项目目录 <code>westminster_meetings/</code>。</p>
+          <input id="save-label-input" class="input mt-10" placeholder="快照名称（可选，如：最终共识）" />
+          <label class="checkbox-row mt-8">
+            <input id="save-archive-chk" type="checkbox" />
+            <span>保存后同时归档会议</span>
+          </label>
+          <button id="btn-save-snapshot-submit" class="pill-btn pill-primary full-width mt-10">立即保存快照</button>
+        </div>
+
+        <div class="section-label mt-16">已保存快照</div>
+        <div id="snapshots-list" class="stack mt-8"></div>
+
+        <div class="section-label mt-18">系统回调日志</div>
+        <div id="callbacks-list" class="stack mt-8"></div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Modal Backdrop -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h3 id="modal-title">标题</h3>
+        <button id="modal-close" class="icon-btn" aria-label="关闭">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <div id="toast-root" class="toast-root"></div>
+  <script type="module" src="/static/app.js?v=8"></script>
+</body>
+</html>
