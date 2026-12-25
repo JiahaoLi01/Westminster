@@ -213,9 +213,9 @@ async def call_seat(
 
 
 @mcp.tool()
-async def wait_task(task_id: str) -> str:
-    """等待某个异步派发（wait=False）的发言任务完成并获取结果。"""
-    run = await get_engine().wait_task(task_id)
+async def wait_task(task_id: str, timeout_seconds: float | None = None) -> str:
+    """等待某个异步派发（wait=False）的发言任务完成并获取结果。可选 timeout_seconds 超时仅返回当前快照，不取消后台任务。"""
+    run = await get_engine().wait_task(task_id, timeout=timeout_seconds)
     return _dump(run.model_dump())
 
 

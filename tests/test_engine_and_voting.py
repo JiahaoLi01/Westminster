@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -307,4 +308,61 @@ async def test_gui_routes_save_export_and_archive(tmp_path: Path) -> None:
         assert r_reopen.status_code == 200
         assert r_reopen.json()["meeting"]["status"] == "active"
     finally:
+        await eng.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_task_shield_and_cancellation_cleanup(tmp_path: Path) -> None:
+    gate = asyncio.Event()
+
+    class SlowMockAdapter(MockAdapter):
+        async def send_turn(self, **kwargs):
+            await gate.wait()
+            return await super().send_turn(**kwargs)
+
+    slow = SlowMockAdapter()
+    eng = ParliamentEngine(
+        data_dir=tmp_path,
+        adapters={
+            ProviderKind.ANTIGRAVITY: slow,
+            ProviderKind.CODEX: slow,
+            ProviderKind.HUMAN: HumanAdapter(),
+            ProviderKind.MOCK: slow,
+        },
+    )
+    try:
+        job = eng.create_job("取消隔离测试", cwd=str(tmp_path))
+        eng.add_seat(job.job_id, "主美", "antigravity", "美术研究")
+        mtg = eng.start_meeting(job.job_id, title="屏蔽测试", agenda="验证 wait_task 超时/取消不杀死后台任务")
+
+        queued = await eng.call_seat(mtg.meeting_id, "主美", instruction="慢任务", wait=False)
+
+        # 1. wait_task timeout returns running snapshot without killing background task
+        snap = await eng.wait_task(queued.task_id, timeout=0.02)
+        assert snap.status == TaskStatus.RUNNING
+
+        # 2. External cancellation of a wait_task caller also shields background task
+        waiter = asyncio.create_task(eng.wait_task(queued.task_id))
+        await asyncio.sleep(0.02)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        # Release gate: background task still completes and persists speech
+        gate.set()
+        done = await eng.wait_task(queued.task_id, timeout=2.0)
+        assert done.status == TaskStatus.COMPLETED
+        assert done.response_text
+
+        # 3. Genuine shutdown cancellation cleans up turn_runs status instead of leaving 'running'
+        gate.clear()
+        queued2 = await eng.call_seat(mtg.meeting_id, "主美", instruction="关闭中断测试", wait=False)
+        await asyncio.sleep(0.02)
+        await eng.close()
+        aborted = eng.store.get_turn_run(queued2.task_id)
+        assert aborted is not None
+        assert aborted.status == TaskStatus.FAILED
+        assert "cancelled" in (aborted.error or "").lower()
+    finally:
+        gate.set()
         await eng.close()

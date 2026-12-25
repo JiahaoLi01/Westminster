@@ -109,9 +109,11 @@ class ParliamentEngine:
         self._bg_tasks: dict[str, asyncio.Task[TurnRun]] = {}
 
     async def close(self) -> None:
-        for task in list(self._bg_tasks.values()):
-            if not task.done():
-                task.cancel()
+        pending = [task for task in list(self._bg_tasks.values()) if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         seen: set[int] = set()
         for adapter in self.adapters.values():
             if id(adapter) not in seen:
@@ -496,6 +498,13 @@ class ParliamentEngine:
                     task_id=run.task_id,
                 )
                 return finished
+            except asyncio.CancelledError:
+                self.store.finish_turn_run(
+                    run.task_id,
+                    status=TaskStatus.FAILED,
+                    error="Task cancelled",
+                )
+                raise
             except Exception as exc:
                 failed = self.store.finish_turn_run(
                     run.task_id,
@@ -519,10 +528,18 @@ class ParliamentEngine:
         bg.add_done_callback(lambda _t, tid=run.task_id: self._bg_tasks.pop(tid, None))
         return run
 
-    async def wait_task(self, task_id: str) -> TurnRun:
+    async def wait_task(self, task_id: str, *, timeout: float | None = None) -> TurnRun:
         bg = self._bg_tasks.get(task_id)
         if bg:
-            return await bg
+            try:
+                if timeout is not None and timeout > 0:
+                    return await asyncio.wait_for(asyncio.shield(bg), timeout=timeout)
+                return await asyncio.shield(bg)
+            except asyncio.TimeoutError:
+                run = self.store.get_turn_run(task_id)
+                if run:
+                    return run
+                raise ValueError(f"Task not found: {task_id}")
         run = self.store.get_turn_run(task_id)
         if not run:
             raise ValueError(f"Task not found: {task_id}")
