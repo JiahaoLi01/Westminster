@@ -1141,7 +1141,7 @@ function renderChamber(shouldAutoScroll) {
     `);
   }
 
-  // Live iMessage-style Typing Bubbles for currently running AI seats!
+  // Live iMessage-style Typing / Live-Thought Bubbles for currently running AI seats!
   for (const run of active_runs || []) {
     if (run.status !== "running") continue;
     if (state.seatFilter && run.seat_name !== state.seatFilter) continue;
@@ -1149,18 +1149,34 @@ function renderChamber(shouldAutoScroll) {
     const av = getSeatAvatar(seatObj || run.seat_name, run.provider);
     const dName = getSeatDisplayName(seatObj, run.seat_name);
     const cName = getSeatCustomName(seatObj);
+    const statusText = (run.live_status || "正在思考…").trim();
+    const createdMs = Date.parse(run.created_at || "");
+    const elapsedSec = Number.isFinite(createdMs) ? Math.max(0, Math.floor((Date.now() - createdMs) / 1000)) : 0;
+    const elapsedLabel = elapsedSec >= 60
+      ? `${Math.floor(elapsedSec / 60)}m ${elapsedSec % 60}s`
+      : `${elapsedSec}s`;
+    const thoughtRaw = (run.thinking_text || "").trim();
+    const streamRaw = (run.response_text || "").trim();
     parts.push(`
       <div class="msg-row">
         ${renderAvatarHtml(av, { size: "sm" })}
         <div class="msg-col">
           <div class="msg-sender-line">
             <span class="msg-sender-name">${esc(dName)}</span>
-            <span class="msg-sender-sub">${cName && seatObj ? `${esc(seatObj.name)} · ` : ""}正在思考…</span>
+            <span class="msg-sender-sub">${cName && seatObj ? `${esc(seatObj.name)} · ` : ""}${esc(statusText)}</span>
+            <span class="msg-live-elapsed">${elapsedLabel}</span>
           </div>
-          <div class="typing-bubble" aria-label="正在输入">
-            <span class="typing-dot"></span>
-            <span class="typing-dot"></span>
-            <span class="typing-dot"></span>
+          <div class="typing-bubble${thoughtRaw || streamRaw ? " typing-bubble-rich" : ""}" aria-label="正在思考">
+            <div class="typing-header">
+              <span class="typing-dots-inline">
+                <span class="typing-dot"></span>
+                <span class="typing-dot"></span>
+                <span class="typing-dot"></span>
+              </span>
+              <span class="typing-status-pill">${esc(statusText)}</span>
+            </div>
+            ${thoughtRaw ? `<pre class="live-thought-box" data-live-scroll="1">${esc(thoughtRaw.slice(-2400))}</pre>` : ""}
+            ${streamRaw ? `<div class="live-stream-preview">${renderMarkdown(streamRaw)}</div>` : ""}
           </div>
         </div>
       </div>
@@ -1173,6 +1189,11 @@ function renderChamber(shouldAutoScroll) {
   }
 
   timeline.innerHTML = parts.join("");
+
+  // Keep live thought boxes auto-scrolled to latest reasoning / tool step
+  timeline.querySelectorAll("[data-live-scroll]").forEach((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
 
   // Click sender name above bubble -> inline rename (preserving canonical role)
   const seatsById = new Map(seats.map((s) => [s.seat_id, s]));
@@ -1374,6 +1395,13 @@ function renderSeatsDrawerTab(view) {
           </div>
         </div>
         ${s.model ? `<div class="small muted mono mt-8">Model ID: ${esc(s.model)}</div>` : ""}
+        ${s.provider !== "human" ? `
+        <div class="seat-meta-row mt-8" style="padding-top:8px;border-top:1px solid var(--border)">
+          <span class="small muted mono" title="${esc(s.external_session_id || "尚未建立会话")}">
+            Session: ${s.external_session_id ? `${esc(s.external_session_id.slice(0, 12))}…` : "全新"}
+          </span>
+          <button type="button" class="pill-btn pill-soft btn-xs" id="btn-profile-reset-session" title="清空过长历史上下文与卡住的思考态，下次以全新会话启动">重置会话</button>
+        </div>` : ""}
       </div>
 
       <div class="glass-card">
@@ -1438,6 +1466,23 @@ function renderSeatsDrawerTab(view) {
       closeInspector();
       renderChamber(false);
     };
+
+    const resetSessBtn = $("#btn-profile-reset-session");
+    if (resetSessBtn) {
+      resetSessBtn.onclick = async () => {
+        try {
+          const res = await api(`/api/jobs/${job.job_id}/seats/${encodeURIComponent(s.name)}/reset-session`, {
+            method: "POST",
+            body: JSON.stringify({ meeting_id: meeting?.meeting_id || null }),
+          });
+          const cleared = res.cleared_running_turns ? `（已清理 ${res.cleared_running_turns} 条卡住任务）` : "";
+          toast(`已重置「${s.name}」底层会话${cleared}，下次发言将用清爽上下文`);
+          refreshAll(false);
+        } catch (err) {
+          toast(`重置会话失败：${err.message}`, true);
+        }
+      };
+    }
 
     const callBtn = $("#btn-profile-call");
     if (callBtn) {

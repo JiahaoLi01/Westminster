@@ -142,9 +142,12 @@ class WestminsterStore:
                     status TEXT NOT NULL,
                     external_session_id TEXT,
                     external_turn_id TEXT,
+                    thinking_text TEXT NOT NULL DEFAULT '',
+                    live_status TEXT NOT NULL DEFAULT '',
                     response_text TEXT,
                     error TEXT,
                     created_at TEXT NOT NULL,
+                    updated_at TEXT,
                     completed_at TEXT
                 );
 
@@ -208,6 +211,16 @@ class WestminsterStore:
                 );
                 """
             )
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(turn_runs)").fetchall()
+            }
+            if "thinking_text" not in cols:
+                conn.execute("ALTER TABLE turn_runs ADD COLUMN thinking_text TEXT NOT NULL DEFAULT ''")
+            if "live_status" not in cols:
+                conn.execute("ALTER TABLE turn_runs ADD COLUMN live_status TEXT NOT NULL DEFAULT ''")
+            if "updated_at" not in cols:
+                conn.execute("ALTER TABLE turn_runs ADD COLUMN updated_at TEXT")
 
     # ---------- Jobs ----------
 
@@ -403,7 +416,7 @@ class WestminsterStore:
             ).fetchall()
         return [self._row_to_seat(r) for r in rows]
 
-    def update_seat_session(self, seat_id: str, external_session_id: str) -> None:
+    def update_seat_session(self, seat_id: str, external_session_id: str | None) -> None:
         with self._connect() as conn:
             conn.execute(
                 "UPDATE seats SET external_session_id = ? WHERE seat_id = ?",
@@ -710,6 +723,7 @@ class WestminsterStore:
         prompt_preview: str,
         status: TaskStatus = TaskStatus.RUNNING,
     ) -> TurnRun:
+        now = utc_now_iso()
         run = TurnRun(
             task_id=_new_id("task"),
             meeting_id=meeting_id,
@@ -720,6 +734,10 @@ class WestminsterStore:
             prompt_preview=prompt_preview[:400],
             status=status,
             external_session_id=seat.external_session_id,
+            thinking_text="",
+            live_status="正在思考…" if status == TaskStatus.RUNNING else "",
+            created_at=now,
+            updated_at=now,
         )
         with self._connect() as conn:
             conn.execute(
@@ -727,9 +745,10 @@ class WestminsterStore:
                 INSERT INTO turn_runs (
                     task_id, meeting_id, seat_id, seat_name, provider, round_num,
                     prompt_preview, status, external_session_id, external_turn_id,
-                    response_text, error, created_at, completed_at
+                    thinking_text, live_status, response_text, error,
+                    created_at, updated_at, completed_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run.task_id,
@@ -742,13 +761,67 @@ class WestminsterStore:
                     run.status.value,
                     run.external_session_id,
                     run.external_turn_id,
+                    run.thinking_text,
+                    run.live_status,
                     run.response_text,
                     run.error,
                     run.created_at,
+                    run.updated_at,
                     run.completed_at,
                 ),
             )
         return run
+
+    def update_turn_progress(
+        self,
+        task_id: str,
+        *,
+        thinking_text: str | None = None,
+        response_text: str | None = None,
+        live_status: str | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE turn_runs
+                SET thinking_text = COALESCE(?, thinking_text),
+                    response_text = COALESCE(?, response_text),
+                    live_status = COALESCE(?, live_status),
+                    updated_at = ?
+                WHERE task_id = ? AND status = 'running'
+                """,
+                (thinking_text, response_text, live_status, now, task_id),
+            )
+
+    def fail_running_turns_for_seat(
+        self,
+        seat_id: str,
+        *,
+        meeting_id: str | None = None,
+        error: str = "Session reset by user",
+    ) -> int:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            if meeting_id:
+                cur = conn.execute(
+                    """
+                    UPDATE turn_runs
+                    SET status = 'failed', live_status = '', error = ?, updated_at = ?, completed_at = ?
+                    WHERE seat_id = ? AND meeting_id = ? AND status = 'running'
+                    """,
+                    (error, now, now, seat_id, meeting_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE turn_runs
+                    SET status = 'failed', live_status = '', error = ?, updated_at = ?, completed_at = ?
+                    WHERE seat_id = ? AND status = 'running'
+                    """,
+                    (error, now, now, seat_id),
+                )
+            return cur.rowcount
 
     def finish_turn_run(
         self,
@@ -757,10 +830,12 @@ class WestminsterStore:
         status: TaskStatus,
         external_session_id: str | None = None,
         external_turn_id: str | None = None,
+        thinking_text: str | None = None,
         response_text: str | None = None,
         error: str | None = None,
     ) -> TurnRun:
-        completed_at = utc_now_iso() if status in (TaskStatus.COMPLETED, TaskStatus.FAILED) else None
+        now = utc_now_iso()
+        completed_at = now if status in (TaskStatus.COMPLETED, TaskStatus.FAILED) else None
         with self._connect() as conn:
             conn.execute(
                 """
@@ -768,8 +843,11 @@ class WestminsterStore:
                 SET status = ?,
                     external_session_id = COALESCE(?, external_session_id),
                     external_turn_id = COALESCE(?, external_turn_id),
+                    thinking_text = COALESCE(?, thinking_text),
+                    live_status = '',
                     response_text = COALESCE(?, response_text),
                     error = COALESCE(?, error),
+                    updated_at = ?,
                     completed_at = COALESCE(?, completed_at)
                 WHERE task_id = ?
                 """,
@@ -777,8 +855,10 @@ class WestminsterStore:
                     status.value,
                     external_session_id,
                     external_turn_id,
+                    thinking_text,
                     response_text,
                     error,
+                    now,
                     completed_at,
                     task_id,
                 ),
@@ -789,6 +869,7 @@ class WestminsterStore:
         return run
 
     def _row_to_turn_run(self, r: sqlite3.Row) -> TurnRun:
+        keys = r.keys()
         return TurnRun(
             task_id=r["task_id"],
             meeting_id=r["meeting_id"],
@@ -800,9 +881,12 @@ class WestminsterStore:
             status=TaskStatus(r["status"]),
             external_session_id=r["external_session_id"],
             external_turn_id=r["external_turn_id"],
+            thinking_text=r["thinking_text"] if "thinking_text" in keys and r["thinking_text"] else "",
+            live_status=r["live_status"] if "live_status" in keys and r["live_status"] else "",
             response_text=r["response_text"],
             error=r["error"],
             created_at=r["created_at"],
+            updated_at=r["updated_at"] if "updated_at" in keys else None,
             completed_at=r["completed_at"],
         )
 
@@ -1232,14 +1316,16 @@ class WestminsterStore:
         with self._connect() as conn:
             jobs_n = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
             mtgs_n = conn.execute("SELECT COUNT(*), COALESCE(MAX(status || current_round), '') FROM meetings").fetchone()
-            seats_n = conn.execute("SELECT COUNT(*), COALESCE(SUM(vote_weight), 0) FROM seats").fetchone()
+            seats_n = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(vote_weight), 0), COALESCE(GROUP_CONCAT(COALESCE(external_session_id, '')), '') FROM seats"
+            ).fetchone()
             ev_row = conn.execute(
                 "SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM meeting_events"
                 + (" WHERE meeting_id = ?" if meeting_id else ""),
                 (meeting_id,) if meeting_id else (),
             ).fetchone()
             run_row = conn.execute(
-                "SELECT COUNT(*), SUM(CASE WHEN status='running' THEN 1 ELSE 0 END), COALESCE(MAX(COALESCE(completed_at, created_at)), '') FROM turn_runs"
+                "SELECT COUNT(*), SUM(CASE WHEN status='running' THEN 1 ELSE 0 END), COALESCE(MAX(COALESCE(updated_at, completed_at, created_at)), '') FROM turn_runs"
                 + (" WHERE meeting_id = ?" if meeting_id else ""),
                 (meeting_id,) if meeting_id else (),
             ).fetchone()

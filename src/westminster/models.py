@@ -120,9 +120,12 @@ class TurnRun(BaseModel):
     status: TaskStatus = TaskStatus.QUEUED
     external_session_id: str | None = None
     external_turn_id: str | None = None
+    thinking_text: str = ""
+    live_status: str = ""
     response_text: str | None = None
     error: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str | None = None
     completed_at: str | None = None
 
 

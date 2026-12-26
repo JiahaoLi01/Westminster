@@ -120,6 +120,23 @@ def set_seat_weight(job_id: str, seat_name: str, vote_weight: float) -> str:
 
 
 @mcp.tool()
+def reset_seat_session(
+    job_id: str,
+    seat_name: str,
+    meeting_id: str | None = None,
+    reset_cursor: bool = False,
+) -> str:
+    """重置某个 AI 席位的底层会话（清除过长上下文与卡住的运行态任务），下次点名将以全新清爽上下文启动。"""
+    res = get_engine().reset_seat_session(
+        job_id,
+        seat_name,
+        meeting_id=meeting_id,
+        reset_cursor=reset_cursor,
+    )
+    return _dump(res)
+
+
+@mcp.tool()
 def start_meeting(
     job_id: str,
     title: str,

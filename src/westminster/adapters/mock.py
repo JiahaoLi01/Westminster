@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-from westminster.adapters.base import DeltaCallback, SeatAdapter, TurnResult
+from westminster.adapters.base import DeltaCallback, ProgressCallback, SeatAdapter, TurnResult
 from westminster.models import Job, Seat
 
 MockResponder = Callable[[Seat, str, dict[str, Any] | None], str]
@@ -30,6 +30,7 @@ class MockAdapter(SeatAdapter):
         system_instructions: str,
         output_schema: dict[str, Any] | None = None,
         on_delta: DeltaCallback | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> TurnResult:
         session_id = seat.external_session_id or f"mock_sess_{uuid.uuid4().hex[:8]}"
         turn_id = f"mock_turn_{len(self.calls) + 1}"

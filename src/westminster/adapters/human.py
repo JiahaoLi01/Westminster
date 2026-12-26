@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from westminster.adapters.base import DeltaCallback, SeatAdapter, TurnResult
+from westminster.adapters.base import DeltaCallback, ProgressCallback, SeatAdapter, TurnResult
 from westminster.models import Job, Seat
 
 
@@ -21,6 +21,7 @@ class HumanAdapter(SeatAdapter):
         system_instructions: str,
         output_schema: dict[str, Any] | None = None,
         on_delta: DeltaCallback | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> TurnResult:
         return TurnResult(
             text=(

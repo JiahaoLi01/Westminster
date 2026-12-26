@@ -256,6 +256,21 @@ def create_http_app(engine: ParliamentEngine | None = None) -> Starlette:
         except (KeyError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
+    async def api_reset_seat_session(request: Request) -> JSONResponse:
+        job_id = request.path_params["job_id"]
+        seat_name = request.path_params["seat_name"]
+        body = await request.json() if await request.body() else {}
+        try:
+            res = eng.reset_seat_session(
+                job_id,
+                seat_name,
+                meeting_id=body.get("meeting_id"),
+                reset_cursor=bool(body.get("reset_cursor", False)),
+            )
+            return JSONResponse(res)
+        except (KeyError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
     async def api_start_meeting(request: Request) -> JSONResponse:
         body = await request.json()
         try:
@@ -470,6 +485,7 @@ def create_http_app(engine: ParliamentEngine | None = None) -> Starlette:
         Route("/api/jobs", api_create_job, methods=["POST"]),
         Route("/api/jobs/{job_id}/seats", api_add_seat, methods=["POST"]),
         Route("/api/jobs/{job_id}/seats/{seat_name}/weight", api_update_seat_weight, methods=["PATCH"]),
+        Route("/api/jobs/{job_id}/seats/{seat_name}/reset-session", api_reset_seat_session, methods=["POST"]),
         Route("/api/meetings", api_start_meeting, methods=["POST"]),
         Route("/api/meetings/{meeting_id}/full", api_meeting_full, methods=["GET"]),
         Route("/api/meetings/{meeting_id}/human/speak", human_speak, methods=["POST"]),

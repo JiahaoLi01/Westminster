@@ -9,7 +9,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from westminster.adapters.base import DeltaCallback, SeatAdapter, TurnResult
+from westminster.adapters.base import DeltaCallback, ProgressCallback, SeatAdapter, TurnResult
 from westminster.models import Job, Seat
 
 TURBO_SANDBOX_VALUES = {"turbo", "always-proceed", "danger-full-access", "full-access", "full"}
@@ -327,6 +327,10 @@ class _AcpProcess:
         await self._configure_session(sid, seat)
         return sid, True
 
+    def drop_session(self, session_id: str) -> None:
+        self._loaded_sessions.discard(session_id)
+        self._session_bootstrapped.discard(session_id)
+
     async def send_turn(
         self,
         *,
@@ -337,6 +341,7 @@ class _AcpProcess:
         system_instructions: str,
         output_schema: dict[str, Any] | None = None,
         on_delta: DeltaCallback | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> TurnResult:
         await self._ensure_started()
         session_id, is_new = await self._ensure_session(
@@ -360,6 +365,47 @@ class _AcpProcess:
         self._session_queues[session_id] = queue
         chunks: list[str] = []
 
+        async def _emit_progress(kind: str, text: str) -> None:
+            if on_progress and text:
+                res = on_progress(kind, text)
+                if asyncio.iscoroutine(res):
+                    await res
+
+        def _extract_text(content: Any) -> str:
+            if isinstance(content, str):
+                return content
+            if isinstance(content, dict):
+                if isinstance(content.get("text"), str):
+                    return content["text"]
+                inner = content.get("content")
+                if isinstance(inner, dict) and isinstance(inner.get("text"), str):
+                    return inner["text"]
+            return ""
+
+        def _describe_tool(upd: dict[str, Any]) -> str:
+            title = str(upd.get("title") or upd.get("name") or upd.get("toolName") or "").strip()
+            kind = str(upd.get("kind") or "").strip()
+            status = str(upd.get("status") or "").strip()
+            raw_in = upd.get("rawInput") or upd.get("input") or {}
+            detail = ""
+            if isinstance(raw_in, dict):
+                for key in ("Path", "path", "file_path", "CommandLine", "command", "query", "pattern"):
+                    val = raw_in.get(key)
+                    if isinstance(val, str) and val.strip():
+                        v = val.strip()
+                        if "\\" in v or "/" in v:
+                            v = Path(v).name or v
+                        detail = v[:60]
+                        break
+            label = title or kind or "tool"
+            if detail and detail not in label:
+                label = f"{label}: {detail}"
+            if status in ("completed", "failed"):
+                return ""
+            return label
+
+        seen_tools: set[str] = set()
+
         async def drain_updates() -> None:
             while True:
                 msg = await queue.get()
@@ -368,16 +414,36 @@ class _AcpProcess:
                 if msg.get("method") == "__eof__":
                     raise RuntimeError(msg.get("error", "Antigravity ACP terminated"))
                 update = (msg.get("params") or {}).get("update") or {}
-                if update.get("sessionUpdate") == "agent_message_chunk":
-                    content = update.get("content") or {}
-                    if content.get("type") == "text":
-                        txt = content.get("text", "")
-                        if txt:
-                            chunks.append(txt)
-                            if on_delta:
-                                res = on_delta(txt)
-                                if asyncio.iscoroutine(res):
-                                    await res
+                kind = update.get("sessionUpdate")
+                if kind == "agent_message_chunk":
+                    txt = _extract_text(update.get("content"))
+                    if txt:
+                        chunks.append(txt)
+                        if on_delta:
+                            res = on_delta(txt)
+                            if asyncio.iscoroutine(res):
+                                await res
+                        await _emit_progress("text", txt)
+                elif kind == "agent_thought_chunk":
+                    txt = _extract_text(update.get("content"))
+                    if txt:
+                        await _emit_progress("thought", txt)
+                elif kind in ("tool_call", "tool_call_update"):
+                    call_id = str(update.get("toolCallId") or update.get("id") or "")
+                    label = _describe_tool(update)
+                    if label:
+                        dedup_key = f"{call_id}:{label}"
+                        if dedup_key not in seen_tools:
+                            seen_tools.add(dedup_key)
+                            await _emit_progress("tool", label)
+                elif kind == "plan":
+                    entries = update.get("entries") or []
+                    for ent in entries:
+                        if isinstance(ent, dict) and ent.get("status") == "in_progress":
+                            c = str(ent.get("content") or "").strip()
+                            if c:
+                                await _emit_progress("status", c[:80])
+                                break
 
         drain_task = asyncio.create_task(drain_updates())
         try:
@@ -475,6 +541,10 @@ class AntigravityAcpAdapter(SeatAdapter):
             self._processes[turbo] = proc
         return proc
 
+    def drop_session(self, session_id: str) -> None:
+        for proc in self._processes.values():
+            proc.drop_session(session_id)
+
     async def send_turn(
         self,
         *,
@@ -485,6 +555,7 @@ class AntigravityAcpAdapter(SeatAdapter):
         system_instructions: str,
         output_schema: dict[str, Any] | None = None,
         on_delta: DeltaCallback | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> TurnResult:
         turbo = _is_turbo_seat(seat, self._default_turbo)
         proc = self._get_process(turbo)
@@ -496,6 +567,7 @@ class AntigravityAcpAdapter(SeatAdapter):
             system_instructions=system_instructions,
             output_schema=output_schema,
             on_delta=on_delta,
+            on_progress=on_progress,
         )
 
     async def close(self) -> None:

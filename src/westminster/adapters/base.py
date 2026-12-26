@@ -10,6 +10,8 @@ from typing import Any
 from westminster.models import Job, Seat
 
 DeltaCallback = Callable[[str], Awaitable[None] | None]
+# (kind, text) where kind is "thought" | "tool" | "text" | "status"
+ProgressCallback = Callable[[str, str], Awaitable[None] | None]
 
 
 @dataclass
@@ -37,8 +39,13 @@ class SeatAdapter(ABC):
         system_instructions: str,
         output_schema: dict[str, Any] | None = None,
         on_delta: DeltaCallback | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> TurnResult:
         """Send a turn prompt to the seat and wait for completion."""
+
+    def drop_session(self, session_id: str) -> None:
+        """Forget a cached provider session/thread id so the next turn starts fresh."""
+        return None
 
     async def close(self) -> None:
         """Cleanly shut down any managed background subprocesses."""

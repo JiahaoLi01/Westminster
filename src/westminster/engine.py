@@ -192,6 +192,36 @@ class ParliamentEngine:
         seat = self.resolve_seat(job_id, seat_name_or_id)
         return self.store.update_seat_weight(seat.seat_id, vote_weight)
 
+    def reset_seat_session(
+        self,
+        job_id: str,
+        seat_name_or_id: str,
+        *,
+        meeting_id: str | None = None,
+        reset_cursor: bool = False,
+    ) -> dict[str, Any]:
+        """Clear a seat's external provider session id so the next turn starts with fresh context."""
+        seat = self.resolve_seat(job_id, seat_name_or_id)
+        old_session = seat.external_session_id
+        if old_session:
+            adapter = self.adapters.get(seat.provider)
+            if adapter is not None:
+                adapter.drop_session(old_session)
+        self.store.update_seat_session(seat.seat_id, None)
+        cleared_runs = self.store.fail_running_turns_for_seat(
+            seat.seat_id,
+            meeting_id=meeting_id,
+            error="Session reset by user",
+        )
+        if meeting_id and reset_cursor:
+            self.store.set_seat_cursor(meeting_id, seat.seat_id, 0)
+        updated = self.resolve_seat(job_id, seat.seat_id)
+        return {
+            "seat": updated.model_dump(),
+            "previous_session_id": old_session,
+            "cleared_running_turns": cleared_runs,
+        }
+
     # ---------- Meetings & Routing ----------
 
     def start_meeting(
@@ -420,6 +450,58 @@ class ParliamentEngine:
                 return failed
 
             try:
+                loop = asyncio.get_running_loop()
+                thinking_chunks: list[str] = []
+                text_chunks: list[str] = []
+                live_status = "正在思考…"
+                last_flush = 0.0
+                dirty = False
+
+                def _flush_progress(force: bool = False) -> None:
+                    nonlocal last_flush, dirty
+                    if not dirty and not force:
+                        return
+                    now_t = loop.time()
+                    if not force and (now_t - last_flush) < 0.35:
+                        return
+                    last_flush = now_t
+                    dirty = False
+                    thought_str = "".join(thinking_chunks)[-8000:]
+                    resp_str = "".join(text_chunks) if text_chunks else None
+                    try:
+                        self.store.update_turn_progress(
+                            run.task_id,
+                            thinking_text=thought_str,
+                            response_text=resp_str,
+                            live_status=live_status,
+                        )
+                    except Exception:
+                        pass
+
+                def _on_progress(kind: str, chunk: str) -> None:
+                    nonlocal live_status, dirty
+                    if kind == "thought":
+                        thinking_chunks.append(chunk)
+                        if not text_chunks:
+                            live_status = "正在思考…"
+                        dirty = True
+                        _flush_progress(False)
+                    elif kind == "tool":
+                        line = f"\n▸ {chunk}\n"
+                        thinking_chunks.append(line)
+                        live_status = f"执行：{chunk[:48]}"
+                        dirty = True
+                        _flush_progress(True)
+                    elif kind == "status":
+                        live_status = chunk[:60]
+                        dirty = True
+                        _flush_progress(True)
+                    elif kind == "text":
+                        text_chunks.append(chunk)
+                        live_status = "正在撰写发言…"
+                        dirty = True
+                        _flush_progress(False)
+
                 result = await adapter.send_turn(
                     job=job,
                     seat=seat,
@@ -428,7 +510,9 @@ class ParliamentEngine:
                     system_instructions=system_instructions,
                     output_schema=output_schema,
                     on_delta=on_delta,
+                    on_progress=_on_progress,
                 )
+                final_thinking = "".join(thinking_chunks)[-8000:]
 
                 if result.external_session_id and result.external_session_id != seat.external_session_id:
                     self.store.update_seat_session(seat.seat_id, result.external_session_id)
@@ -484,6 +568,7 @@ class ParliamentEngine:
                     status=TaskStatus.COMPLETED,
                     external_session_id=result.external_session_id,
                     external_turn_id=result.external_turn_id,
+                    thinking_text=final_thinking,
                     response_text=result.text,
                 )
                 await self.callbacks.emit(

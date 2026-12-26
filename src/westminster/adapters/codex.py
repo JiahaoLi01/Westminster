@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from westminster.adapters.base import DeltaCallback, SeatAdapter, TurnResult
+from westminster.adapters.base import DeltaCallback, ProgressCallback, SeatAdapter, TurnResult
 from westminster.models import Job, Seat
 
 
@@ -66,6 +66,30 @@ def _normalize_codex_effort(effort: str | None, default: str = "xhigh") -> str:
     return val or default
 
 
+async def _read_line_unbounded(stream: asyncio.StreamReader) -> bytes:
+    """Read a newline-delimited line of arbitrary size without raising LimitOverrunError."""
+    buf = bytearray()
+    while True:
+        try:
+            chunk = await stream.readuntil(b"\n")
+            if not buf:
+                return chunk
+            buf.extend(chunk)
+            return bytes(buf)
+        except asyncio.IncompleteReadError as exc:
+            if exc.partial:
+                buf.extend(exc.partial)
+            return bytes(buf)
+        except asyncio.LimitOverrunError as exc:
+            if exc.consumed > 0:
+                buf.extend(await stream.readexactly(exc.consumed))
+            else:
+                part = await stream.read(1024 * 1024)
+                if not part:
+                    return bytes(buf)
+                buf.extend(part)
+
+
 class CodexAppServerAdapter(SeatAdapter):
     """Manages a persistent `codex app-server --listen stdio://` subprocess.
 
@@ -104,8 +128,15 @@ class CodexAppServerAdapter(SeatAdapter):
 
     async def _ensure_started(self) -> None:
         async with self._start_lock:
-            if self._proc is not None and self._proc.returncode is None:
+            if (
+                self._proc is not None
+                and self._proc.returncode is None
+                and self._reader_task is not None
+                and not self._reader_task.done()
+            ):
                 return
+            if self._proc is not None or self._reader_task is not None or self._stderr_task is not None:
+                await self._close_unlocked()
             cmd = [*resolve_codex_binary(self._explicit_binary), "app-server", "--listen", "stdio://"]
             self._proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -125,9 +156,10 @@ class CodexAppServerAdapter(SeatAdapter):
             await self._notify("initialized")
 
     async def _read_stderr_loop(self) -> None:
-        assert self._proc and self._proc.stderr
+        proc = self._proc
+        assert proc and proc.stderr
         while True:
-            line = await self._proc.stderr.readline()
+            line = await _read_line_unbounded(proc.stderr)
             if not line:
                 break
             text = line.decode("utf-8", errors="replace").rstrip()
@@ -137,10 +169,12 @@ class CodexAppServerAdapter(SeatAdapter):
                     self._stderr_tail.pop(0)
 
     async def _read_stdout_loop(self) -> None:
-        assert self._proc and self._proc.stdout
+        proc = self._proc
+        assert proc and proc.stdout
+        loop_exc: BaseException | None = None
         try:
             while True:
-                raw = await self._proc.stdout.readline()
+                raw = await _read_line_unbounded(proc.stdout)
                 if not raw:
                     break
                 line = raw.decode("utf-8", errors="replace").strip()
@@ -175,11 +209,23 @@ class CodexAppServerAdapter(SeatAdapter):
                     turn_id = params.get("turnId") or (params.get("turn") or {}).get("id")
                     if turn_id and turn_id in self._turn_queues:
                         await self._turn_queues[turn_id].put(msg)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            loop_exc = exc
         finally:
+            detail = f" ({type(loop_exc).__name__}: {loop_exc})" if loop_exc is not None else ""
             err = RuntimeError(
-                "Codex app-server exited unexpectedly. stderr="
+                f"Codex app-server exited unexpectedly{detail}. stderr="
                 + " | ".join(self._stderr_tail[-5:])
             )
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            if self._proc is proc:
+                self._loaded_threads.clear()
             for fut in list(self._pending_responses.values()):
                 if not fut.done():
                     fut.set_exception(err)
@@ -217,6 +263,13 @@ class CodexAppServerAdapter(SeatAdapter):
             await self._proc.stdin.drain()
 
     async def _request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if (
+            self._proc is None
+            or self._proc.returncode is not None
+            or self._reader_task is None
+            or self._reader_task.done()
+        ):
+            raise RuntimeError("Codex app-server stdout reader is not running")
         self._req_id += 1
         rid = self._req_id
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
@@ -224,7 +277,11 @@ class CodexAppServerAdapter(SeatAdapter):
         msg: dict[str, Any] = {"jsonrpc": "2.0", "id": rid, "method": method}
         if params is not None:
             msg["params"] = params
-        await self._send_raw(msg)
+        try:
+            await self._send_raw(msg)
+        except Exception:
+            self._pending_responses.pop(rid, None)
+            raise
         return await fut
 
     async def _notify(self, method: str, params: dict[str, Any] | None = None) -> None:
@@ -259,14 +316,18 @@ class CodexAppServerAdapter(SeatAdapter):
                 }
                 if seat.model:
                     resume_params["model"] = seat.model
-                res = await self._request("thread/resume", resume_params)
+                res = await asyncio.wait_for(
+                    self._request("thread/resume", resume_params),
+                    timeout=120.0,
+                )
                 tid = res["thread"]["id"]
                 self._loaded_threads.add(tid)
                 self._thread_policies[tid] = (sandbox, approval)
                 return tid
-            except Exception:
-                # Fall through to create a fresh thread if the old rollout is unavailable.
-                pass
+            except Exception as exc:
+                self._stderr_tail.append(f"thread/resume failed ({type(exc).__name__}: {exc})")
+                # Fall through to create a fresh thread; ensure the subprocess & reader are alive.
+                await self._ensure_started()
 
         start_params: dict[str, Any] = {
             "cwd": cwd,
@@ -291,6 +352,10 @@ class CodexAppServerAdapter(SeatAdapter):
             pass
         return tid
 
+    def drop_session(self, session_id: str) -> None:
+        self._loaded_threads.discard(session_id)
+        self._thread_policies.pop(session_id, None)
+
     async def send_turn(
         self,
         *,
@@ -301,6 +366,7 @@ class CodexAppServerAdapter(SeatAdapter):
         system_instructions: str,
         output_schema: dict[str, Any] | None = None,
         on_delta: DeltaCallback | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> TurnResult:
         await self._ensure_started()
         thread_id = await self._ensure_thread(
@@ -349,6 +415,25 @@ class CodexAppServerAdapter(SeatAdapter):
                             res = on_delta(chunk)
                             if asyncio.iscoroutine(res):
                                 await res
+                        if on_progress:
+                            res = on_progress("text", chunk)
+                            if asyncio.iscoroutine(res):
+                                await res
+                elif method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta") and params.get("turnId") == turn_id:
+                    delta = params.get("delta", "")
+                    if delta and on_progress:
+                        res = on_progress("thought", delta)
+                        if asyncio.iscoroutine(res):
+                            await res
+                elif method == "item/started" and params.get("turnId") == turn_id:
+                    item = params.get("item") or {}
+                    itype = item.get("type")
+                    if on_progress and itype and itype not in ("agentMessage", "userMessage", "reasoning"):
+                        cmd = item.get("command") or item.get("tool") or item.get("name") or ""
+                        label = f"{itype}: {str(cmd)[:60]}" if cmd else str(itype)
+                        res = on_progress("tool", label)
+                        if asyncio.iscoroutine(res):
+                            await res
                 elif method == "item/completed" and params.get("turnId") == turn_id:
                     item = params.get("item") or {}
                     if item.get("type") == "agentMessage":
@@ -362,7 +447,8 @@ class CodexAppServerAdapter(SeatAdapter):
                         turn_payload = turn_obj
                         break
                 elif method == "error" and params.get("turnId") == turn_id:
-                    raise RuntimeError(f"Codex turn error: {params}")
+                    if not params.get("willRetry"):
+                        raise RuntimeError(f"Codex turn error: {params}")
 
             final_text = "".join(deltas).strip()
             if not final_text and completed_item_texts:
@@ -379,6 +465,10 @@ class CodexAppServerAdapter(SeatAdapter):
             self._thread_event_queues.pop(thread_id, None)
 
     async def close(self) -> None:
+        async with self._start_lock:
+            await self._close_unlocked()
+
+    async def _close_unlocked(self) -> None:
         proc = self._proc
         self._proc = None
         if proc is not None:
@@ -397,7 +487,8 @@ class CodexAppServerAdapter(SeatAdapter):
             transport = getattr(proc, "_transport", None)
             if transport is not None:
                 transport.close()
-        tasks = [t for t in (self._reader_task, self._stderr_task) if t is not None]
+        current = asyncio.current_task()
+        tasks = [t for t in (self._reader_task, self._stderr_task) if t is not None and t is not current]
         for t in tasks:
             t.cancel()
         if tasks:
